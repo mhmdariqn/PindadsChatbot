@@ -21,10 +21,13 @@ from llama_index.llms.mistralai import MistralAI
 
 load_dotenv()
 
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "mistral").lower()
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
-CHROMA_API_KEY = os.getenv("CHROMA_API_KEY")
-CHROMA_TENANT = os.getenv("CHROMA_TENANT")
-CHROMA_DATABASE = os.getenv("CHROMA_DATABASE")
+MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "ministral-8b-latest")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-m3")
+CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
 SEED_ADMIN_PASSWORD = os.getenv("ADMIN_SECRET", "rahasia_admin")
 
 USERS_DB_FILE = "users_db.json"
@@ -165,20 +168,25 @@ def save_faqs_to_db(data):
     except Exception as e:
         print(f"Gagal menyimpan faqs db: {e}")
 
-if not MISTRAL_API_KEY or not CHROMA_API_KEY:
-    raise ValueError("MISTRAL_API_KEY dan CHROMA_API_KEY wajib diisi di .env")
+if LLM_PROVIDER == "ollama":
+    from llama_index.llms.ollama import Ollama
 
-llm = MistralAI(api_key=MISTRAL_API_KEY, model="mistral-large-latest")
-embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-base-en-v1.5")
+    llm = Ollama(
+        model=OLLAMA_MODEL,
+        base_url=OLLAMA_BASE_URL,
+        request_timeout=120.0,
+    )
+else:
+    if not MISTRAL_API_KEY:
+        raise ValueError("MISTRAL_API_KEY wajib diisi di .env saat LLM_PROVIDER=mistral")
+    llm = MistralAI(api_key=MISTRAL_API_KEY, model=MISTRAL_MODEL)
+
+embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL)
 
 try:
-    client = chromadb.CloudClient(
-        api_key=CHROMA_API_KEY,
-        tenant=CHROMA_TENANT,
-        database=CHROMA_DATABASE,
-    )
+    client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
 except Exception as e:
-    print(f"Warning: Koneksi ChromaDB gagal saat startup. {e}")
+    print(f"Warning: Inisialisasi ChromaDB lokal gagal saat startup. {e}")
     client = None
 
 saved_divisions = load_divisions_from_db()
@@ -456,12 +464,6 @@ async def upload_file(division_id: str, file: UploadFile = File(...)):
     with open(file_path, "wb") as f:
         f.write(content_bytes)
 
-    try:
-        coll = client.get_collection(division_id)
-        coll.delete(where={"division": division_id})
-    except Exception:
-        pass
-        
     text_content = ""
     try:
         reader = PdfReader(file_path)
@@ -475,10 +477,20 @@ async def upload_file(division_id: str, file: UploadFile = File(...)):
     if not text_content.strip():
         raise HTTPException(status_code=400, detail="PDF kosong/gambar scan")
 
-    doc = Document(text=text_content, metadata={"filename": safe_filename, "division": division_id})
-    index = get_index_for_division(division_id)
-    index.insert(doc)
+    try:
+        coll = client.get_collection(division_id)
+        coll.delete(where={"division": division_id})
+    except Exception:
+        pass
 
+    try:
+        doc = Document(text=text_content, metadata={"filename": safe_filename, "division": division_id})
+        index = get_index_for_division(division_id)
+        index.insert(doc)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Gagal menyimpan indeks ke ChromaDB: {str(e)}")
+
+    DOCUMENTS = [d for d in DOCUMENTS if d.get("division_id") != division_id]
     DOCUMENTS.append({
         "filename": safe_filename,
         "division_id": division_id,
@@ -498,7 +510,7 @@ async def download_pdf_admin(filename: str):
         raise HTTPException(status_code=404, detail="File not found")
     return FileResponse(file_path, media_type="application/pdf", filename=filename)
 
-@app.get("/faqs")
+@app.get("/faqs", dependencies=[Depends(get_admin_token)])
 async def get_faqs():
     doc_faqs = []
     for idx, doc in enumerate(DOCUMENTS):
@@ -531,7 +543,7 @@ async def add_faq(data: NewFaq):
 
     return faq
 
-@app.get("/stats")
+@app.get("/stats", dependencies=[Depends(get_admin_token)])
 async def get_stats():
     monthly_list = [{"month": k, "count": v} for k, v in MONTHLY_HITS.items()]
     return {
@@ -541,7 +553,7 @@ async def get_stats():
         "total_documents": len(DOCUMENTS)
     }
 
-@app.get("/unanswered")
+@app.get("/unanswered", dependencies=[Depends(get_admin_token)])
 async def get_unanswered():
     return UNANSWERED
 
